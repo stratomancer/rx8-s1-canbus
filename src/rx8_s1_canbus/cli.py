@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import time
+from datetime import datetime
 from typing import Any, Iterable, List, Optional, Sequence
 
 import typer
@@ -54,7 +55,7 @@ def format_sample(sample: dict[str, Any], *, show_timestamp: bool = True) -> str
     parts: list[str] = []
     if show_timestamp:
         timestamp = float(sample.get("timestamp", time.time()))
-        parts.append(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(timestamp)))
+        parts.append(datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S.%f"))
 
     pid = sample.get("pid")
     pid_text = f"0x{pid:04X}" if isinstance(pid, int) else "UNKNOWN"
@@ -80,6 +81,31 @@ def format_sample(sample: dict[str, Any], *, show_timestamp: bool = True) -> str
     parts.append(
         f"{pid_text} {name}: {decoded_text}{units_suffix} [raw={raw_text} rx={rx_text}]"
     )
+    return " | ".join(parts)
+
+
+def format_can_sample(sample: dict[str, Any], *, show_timestamp: bool = True) -> str:
+    """Render one CLI output line for a passive CAN sample."""
+    parts: list[str] = []
+    if show_timestamp:
+        timestamp = float(sample.get("timestamp", time.time()))
+        parts.append(datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S.%f"))
+
+    can_id = sample.get("id")
+    can_id_text = f"0x{can_id:03X}" if isinstance(can_id, int) else "UNKNOWN"
+    name = str(sample.get("name", "Unnamed CAN Frame"))
+    raw = sample.get("raw")
+    raw_text = raw.hex().upper() if isinstance(raw, (bytes, bytearray)) else str(raw)
+    decoded = sample.get("decoded")
+    if isinstance(decoded, dict):
+        details = ", ".join(
+            f"{key}={value}"
+            for key, value in decoded.items()
+            if key not in {"id", "name", "raw"}
+        )
+    else:
+        details = str(decoded)
+    parts.append(f"{can_id_text} {name}: {details} [raw={raw_text}]")
     return " | ".join(parts)
 
 
@@ -124,6 +150,11 @@ def monitor(
     baudrate: Optional[int] = typer.Option(None, help="Force a serial baudrate instead of auto-detecting."),
     bus: str = typer.Option("HS", help="CAN bus selection: HS or MS."),
     interval: float = typer.Option(0.25, help="Polling interval in seconds between PID sweeps."),
+    request_timeout_ms: int = typer.Option(
+        150,
+        min=1,
+        help="Adapter/ECU request timeout in milliseconds for each PID read.",
+    ),
     count: Optional[int] = typer.Option(None, help="Stop after displaying this many matching samples."),
     session: bool = typer.Option(True, "--session/--no-session", help="Start a diagnostic session before polling."),
     continue_on_error: bool = typer.Option(
@@ -157,6 +188,7 @@ def monitor(
             requested_pids,
             poll_interval=interval,
             continue_on_error=continue_on_error,
+            request_timeout_ms=request_timeout_ms,
         )
 
         try:
@@ -198,6 +230,58 @@ def list_pids(
             continue
         units = f" [{definition.units}]" if definition.units else ""
         typer.echo(f"0x{pid:04X} {definition.name}{units}")
+
+
+@app.command("sniff")
+def sniff(
+    can_ids: List[str] = typer.Argument(
+        None,
+        help="CAN IDs to decode, as aliases like 0x201 or decimal IDs. Defaults to all known RX-8 broadcast frames.",
+    ),
+    port: str = typer.Option("/dev/ttyUSB0", help="Serial device path for the vLinker FS."),
+    baudrate: Optional[int] = typer.Option(None, help="Force a serial baudrate instead of auto-detecting."),
+    bus: str = typer.Option("HS", help="CAN bus selection: HS or MS."),
+    count: Optional[int] = typer.Option(None, help="Stop after displaying this many matching frames."),
+    show_timestamp: bool = typer.Option(
+        True,
+        "--timestamp/--no-timestamp",
+        help="Display timestamps in sniff output.",
+    ),
+) -> None:
+    """Passively listen for and decode known RX-8 CAN broadcast frames."""
+    selected_bus = bus.strip().upper()
+    if selected_bus not in {"HS", "MS"}:
+        raise typer.BadParameter("bus must be HS or MS")
+
+    requested_ids = [int(value, 0) for value in can_ids] if can_ids else None
+
+    with Rx8VLinkerFS(port=port, baudrate=baudrate, connect_immediately=True) as adapter:
+        if selected_bus != "HS":
+            adapter.switch_bus(selected_bus)
+
+        if requested_ids:
+            label = ", ".join(f"0x{can_id:03X}" for can_id in requested_ids)
+        else:
+            label = "all known RX-8 CAN IDs"
+        typer.echo(f"Connected to {port} on {selected_bus}-CAN; passively sniffing {label}")
+
+        sample_queue = adapter.get_passive_can_data(requested_ids)
+        emitted = 0
+        try:
+            while True:
+                sample = sample_queue.get(timeout=2.0)
+                if "error" in sample:
+                    raise typer.Exit(code=1)
+                typer.echo(format_can_sample(sample, show_timestamp=show_timestamp))
+                emitted += 1
+                if count is not None and emitted >= count:
+                    break
+        except queue.Empty as exc:
+            raise typer.Exit(code=1) from exc
+        except KeyboardInterrupt:
+            typer.echo("Stopping sniff.")
+        finally:
+            adapter.stop_passive_can_data()
 
 
 def main() -> None:

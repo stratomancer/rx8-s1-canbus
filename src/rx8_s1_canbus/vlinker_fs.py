@@ -103,9 +103,13 @@ class Rx8VLinkerFS:
         self.current_protocol: Optional[int] = None
         self._current_header: Optional[int] = None
         self._current_receive_filter: Optional[int] = None
+        self._current_request_timeout_ms: Optional[int] = None
         self._poll_thread: Optional[threading.Thread] = None
         self._poll_stop_event = threading.Event()
         self._poll_queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+        self._passive_thread: Optional[threading.Thread] = None
+        self._passive_stop_event = threading.Event()
+        self._passive_queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
         self._serial_lock = threading.RLock()
 
         if connect_immediately:
@@ -144,6 +148,7 @@ class Rx8VLinkerFS:
     def close(self) -> None:
         """Stop background polling and close the serial port."""
         self.stop_live_data()
+        self.stop_passive_can_data()
 
         if self.serial is not None:
             try:
@@ -177,9 +182,12 @@ class Rx8VLinkerFS:
         protocol = self.DEFAULT_HS_PROTOCOL if bus == "HS" else self.DEFAULT_MS_PROTOCOL
         bitrate = 500_000 if bus == "HS" else 125_000
 
-        self._send_at(f"STP {protocol:02d}", expect_ok=True)
-        self._send_at(f"STPBR {bitrate}", expect_ok=True)
-        self._send_at("STPO", expect_ok=False)
+        if bus == "HS":
+            self._send_at("ATSP6", expect_ok=True)
+        else:
+            self._send_at(f"STP {protocol:02d}", expect_ok=True)
+            self._send_at(f"STPBR {bitrate}", expect_ok=True)
+            self._send_at("STPO", expect_ok=False)
         self._send_at("ATCAF1", expect_ok=True)
         self._send_at(f"ATSH {self.tx_id:03X}", expect_ok=True)
         self._send_at(f"ATCRA {self.rx_id:03X}", expect_ok=True)
@@ -313,6 +321,7 @@ class Rx8VLinkerFS:
         poll_interval: float = 0.10,
         callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         continue_on_error: bool = True,
+        request_timeout_ms: int = 150,
     ) -> "queue.Queue[Dict[str, Any]]":
         """
         Start a background polling loop and return a queue of decoded samples.
@@ -333,7 +342,7 @@ class Rx8VLinkerFS:
                     if self._poll_stop_event.is_set():
                         break
                     try:
-                        sample = self.read_pid(pid)
+                        sample = self.read_pid_with_timeout(pid, timeout_ms=request_timeout_ms)
                         self._poll_queue.put(sample)
                         if callback is not None:
                             callback(sample)
@@ -360,12 +369,149 @@ class Rx8VLinkerFS:
         self._poll_thread.start()
         return self._poll_queue
 
+    def read_pid_with_timeout(self, pid_or_alias: Union[int, str], *, timeout_ms: int) -> Dict[str, Any]:
+        """Read a single RX-8 PID with a caller-specified request timeout."""
+        pid = self.resolve_pid(pid_or_alias)
+        result = self.send_diagnostic_request(
+            [0x22, (pid >> 8) & 0xFF, pid & 0xFF],
+            expected_service=0x62,
+            timeout_ms=timeout_ms,
+        )
+        data = result["data"]
+        if len(data) < 2:
+            raise Rx8CanError(f"Malformed 0x62 response for PID 0x{pid:04X}: {data!r}")
+
+        response_pid = (data[0] << 8) | data[1]
+        if response_pid != pid:
+            raise Rx8CanError(
+                f"Response PID mismatch. Requested 0x{pid:04X}, received 0x{response_pid:04X}"
+            )
+
+        raw_payload = bytes(data[2:])
+        decoded = self.decode_pid(pid, raw_payload)
+
+        return {
+            "timestamp": time.time(),
+            "pid": pid,
+            "name": self.RX8_PIDS.get(pid, PidDefinition(pid, f"0x{pid:04X}", tuple())).name,
+            "raw": raw_payload,
+            "decoded": decoded,
+            "units": self.RX8_PIDS.get(pid, PidDefinition(pid, "", tuple())).units,
+            "service": result["service"],
+            "rx_id": result["rx_id"],
+        }
+
     def stop_live_data(self, timeout: float = 1.0) -> None:
         """Stop background live polling if it is running."""
         self._poll_stop_event.set()
         if self._poll_thread and self._poll_thread.is_alive():
             self._poll_thread.join(timeout=timeout)
         self._poll_thread = None
+
+    def get_passive_can_data(
+        self,
+        can_ids: Optional[Sequence[int]] = None,
+        callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> "queue.Queue[Dict[str, Any]]":
+        """Start passive CAN monitoring and return a queue of decoded CAN frames."""
+        if self._passive_thread and self._passive_thread.is_alive():
+            raise RuntimeError("Passive CAN monitoring is already running.")
+
+        allowed_ids = set(can_ids or self.RX8_CAN_IDS.keys())
+        self._passive_stop_event.clear()
+        self._passive_queue = queue.Queue()
+
+        def _worker() -> None:
+            try:
+                if self.serial is None or not self.serial.is_open:
+                    self._passive_queue.put({"timestamp": time.time(), "error": "Serial port is not open."})
+                    return
+
+                with self._serial_lock:
+                    # Reconfigure the adapter into a minimal passive-monitor setup.
+                    # This mirrors the direct serial probe that successfully showed
+                    # broadcast traffic from the vehicle.
+                    self._send_at("ATZ", expect_ok=False, timeout=1.5)
+                    time.sleep(0.40)
+                    self._send_at("ATE0", expect_ok=True)
+                    self._send_at("ATL0", expect_ok=True)
+                    self._send_at("ATS0", expect_ok=True)
+                    self._send_at("ATH1", expect_ok=True)
+                    self._send_at("ATAL", expect_ok=True)
+                    if self.current_bus == "MS":
+                        self._send_at(f"STP {self.DEFAULT_MS_PROTOCOL:02d}", expect_ok=True)
+                        self._send_at("STPO", expect_ok=False)
+                    else:
+                        self._send_at("ATSP6", expect_ok=True)
+                    self._send_at("ATCRA", expect_ok=True)
+
+                    self.serial.write(b"ATMA\r")
+                    self.serial.flush()
+
+                    buffer = ""
+                    while not self._passive_stop_event.is_set():
+                        time.sleep(0.05)
+                        chunk = self.serial.read_all()
+                        if not chunk:
+                            continue
+
+                        buffer += chunk.decode("ascii", errors="ignore")
+                        lines = re.split(r"[\r\n]+", buffer)
+                        buffer = lines.pop() if lines else ""
+
+                        for line in lines:
+                            cleaned = line.strip()
+                            if not cleaned or cleaned in {"ATMA", "OK", "STOPPED", ">"}:
+                                continue
+
+                            frames = self._extract_can_frames([cleaned])
+                            for arbitration_id, data in frames:
+                                if arbitration_id is None or arbitration_id not in allowed_ids:
+                                    continue
+
+                                try:
+                                    decoded = self.decode_known_can_frame(arbitration_id, data)
+                                except Exception:
+                                    continue
+
+                                sample = {
+                                    "timestamp": time.time(),
+                                    "id": arbitration_id,
+                                    "name": decoded.get("name", f"0x{arbitration_id:03X}"),
+                                    "raw": bytes(data),
+                                    "decoded": decoded,
+                                }
+                                self._passive_queue.put(sample)
+                                if callback is not None:
+                                    callback(sample)
+
+                    self.serial.write(b"\r")
+                    self.serial.flush()
+                    time.sleep(0.1)
+                    self.serial.read_all()
+
+                    # Restore the diagnostic-oriented adapter configuration so the
+                    # same connection can continue to be used afterwards.
+                    self._initialize_adapter()
+                    if self.current_bus is not None:
+                        self.switch_bus(self.current_bus)
+            except Exception as exc:  # noqa: BLE001
+                self._passive_queue.put({"timestamp": time.time(), "error": str(exc)})
+
+        self._passive_thread = threading.Thread(
+            target=_worker,
+            name="Rx8VLinkerPassiveCan",
+            daemon=True,
+        )
+        self._passive_thread.start()
+        return self._passive_queue
+
+    def stop_passive_can_data(self, timeout: float = 1.0) -> None:
+        """Stop passive CAN monitoring if it is running."""
+        self._passive_stop_event.set()
+        if self._passive_thread and self._passive_thread.is_alive():
+            self._passive_thread.join(timeout=timeout)
+        self._passive_thread = None
 
     # ---------------------------------------------------------------------
     # Raw CAN frame support
@@ -631,20 +777,23 @@ class Rx8VLinkerFS:
                 )
                 probe.reset_input_buffer()
                 probe.reset_output_buffer()
-                probe.write(b"ATI\r")
+                probe.write(b"\rSTI\rAT@1\rATI\r")
                 probe.flush()
 
-                deadline = time.time() + 0.6
+                deadline = time.time() + 1.0
                 data = bytearray()
                 while time.time() < deadline:
                     chunk = probe.read(256)
                     if chunk:
                         data.extend(chunk)
-                        if b">" in data:
+                        text = data.decode("ascii", errors="ignore").upper()
+                        if b">" in data and any(
+                            token in text for token in ("ELM", "OBDLINK", "STN", "VLINKER", "OBDII")
+                        ):
                             break
 
                 text = data.decode("ascii", errors="ignore").upper()
-                if any(token in text for token in ("ELM", "OBDLINK", "STN", "VLINKER")):
+                if any(token in text for token in ("ELM", "OBDLINK", "STN", "VLINKER", "OBDII")):
                     if probe.is_open:
                         probe.close()
                     return candidate
@@ -665,7 +814,7 @@ class Rx8VLinkerFS:
         time.sleep(0.40)
         self._send_at("ATE0", expect_ok=True)
         self._send_at("ATL0", expect_ok=True)
-        self._send_at("ATS1", expect_ok=True)
+        self._send_at("ATS0", expect_ok=True)
         self._send_at("ATH1", expect_ok=True)
         self._send_at("ATAL", expect_ok=True)
         self._send_at("ATAT1", expect_ok=True)
@@ -674,6 +823,7 @@ class Rx8VLinkerFS:
         self._send_at("STCSEGT 1", expect_ok=True)
         self._send_at("STPTOT 300", expect_ok=True)
         self._send_at("STPTO 150", expect_ok=True)
+        self._current_request_timeout_ms = 150
         self._send_at("STPTRQ 0", expect_ok=True)
 
     def _set_header_and_filter(self, tx_id: int, rx_id: int) -> None:
@@ -778,6 +928,27 @@ class Rx8VLinkerFS:
             if not tokens:
                 continue
 
+            if len(tokens) == 1:
+                token = tokens[0]
+                if len(token) > 5 and len(token[3:]) % 2 == 0:
+                    try:
+                        header = int(token[:3], 16)
+                        data_bytes = [int(token[index:index + 2], 16) for index in range(3, len(token), 2)]
+                    except ValueError:
+                        data_bytes = []
+                    if data_bytes:
+                        frames.append((header, data_bytes))
+                        continue
+                if len(token) > 10 and len(token[8:]) % 2 == 0:
+                    try:
+                        header = int(token[:8], 16)
+                        data_bytes = [int(token[index:index + 2], 16) for index in range(8, len(token), 2)]
+                    except ValueError:
+                        data_bytes = []
+                    if data_bytes:
+                        frames.append((header, data_bytes))
+                        continue
+
             header: Optional[int] = None
             data_tokens: List[str]
 
@@ -835,6 +1006,13 @@ class Rx8VLinkerFS:
                     return payload[:total_len]
 
             return payload[:total_len]
+
+        # Some adapter modes (notably with CAN auto-formatting enabled) can return
+        # already de-framed payload bytes without the ISO-TP PCI prefix. In that
+        # case the first byte is the service identifier itself (for example 0x50,
+        # 0x62, or 0x7F) rather than a single/first-frame PCI byte.
+        if first[0] >= 0x40:
+            return first
 
         # In practice service responses we care about should be SF or FF/CF.
         # Return the raw data bytes if the adapter gave us something unusual.

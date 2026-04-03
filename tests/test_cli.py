@@ -54,7 +54,28 @@ class FakeAdapter:
         )
         return sample_queue
 
+    def get_passive_can_data(self, *args, **kwargs) -> "queue.Queue[dict[str, object]]":
+        sample_queue: "queue.Queue[dict[str, object]]" = queue.Queue()
+        sample_queue.put(
+            {
+                "timestamp": 1.0,
+                "id": 0x201,
+                "name": "PCM Vehicle Speed & Engine RPM",
+                "raw": bytes.fromhex("1075FFFF271000FF"),
+                "decoded": {
+                    "id": 0x201,
+                    "name": "PCM Vehicle Speed & Engine RPM",
+                    "rpm_cluster": 1090.0,
+                    "speed_kmh": 0.0,
+                },
+            }
+        )
+        return sample_queue
+
     def stop_live_data(self, timeout: float = 1.0) -> None:
+        return None
+
+    def stop_passive_can_data(self, timeout: float = 1.0) -> None:
         return None
 
 
@@ -99,3 +120,24 @@ def test_list_pids_cli_filters_output() -> None:
     assert result.exit_code == 0
     assert "Engine RPM" in result.stdout
     assert "Engine Coolant Temperature" not in result.stdout
+
+
+def test_sniff_cli_outputs_passive_can_frames(monkeypatch) -> None:
+    import rx8_s1_canbus.cli as cli_module
+
+    monkeypatch.setattr(cli_module, "Rx8VLinkerFS", FakeAdapter)
+
+    result = runner.invoke(
+        app,
+        [
+            "sniff",
+            "0x201",
+            "--count",
+            "1",
+            "--no-timestamp",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "0x201 PCM Vehicle Speed & Engine RPM" in result.stdout
+    assert "rpm_cluster=1090.0" in result.stdout
