@@ -1,0 +1,89 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rx8-s1-canbus"
+version = "0.1.0"
+description = "Production-oriented Mazda RX-8 Series 1 CAN/KWP2000 tooling for the Vgate vLinker FS USB adapter on Linux."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = [
+  "automotive",
+  "canbus",
+  "diagnostics",
+  "kwp2000",
+  "linux",
+  "mazda",
+  "mazda-rx8",
+  "pyserial",
+  "rx8",
+  "vgate",
+  "vlinker"
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Embedded Systems",
+  "Topic :: System :: Hardware :: Hardware Drivers",
+  "Typing :: Typed"
+]
+dependencies = [
+  "pyserial>=3.5,<4",
+  "typer>=0.12,<1"
+]
+
+[project.scripts]
+rx8-canbus = "rx8_s1_canbus.cli:main"
+
+[project.optional-dependencies]
+dev = [
+  "build>=1.2",
+  "mypy>=1.10",
+  "pytest>=8.0",
+  "pytest-cov>=5.0",
+  "ruff>=0.6",
+  "twine>=5.0"
+]
+
+[project.urls]
+Homepage = "https://github.com/your-org/rx8-s1-canbus"
+Repository = "https://github.com/your-org/rx8-s1-canbus"
+Issues = "https://github.com/your-org/rx8-s1-canbus/issues"
+
+[tool.setuptools]
+include-package-data = true
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+rx8_s1_canbus = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.mypy]
+python_version = "3.10"
+warn_unused_configs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+disallow_untyped_defs = true
+no_implicit_optional = true
